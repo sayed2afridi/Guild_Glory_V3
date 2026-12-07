@@ -79,6 +79,12 @@ WEB_PORT = int(os.environ.get("PORT", 20000))
 ACCOUNTS_FILE = os.path.join(CURRENT_DIR, "accounts.json")
 TOKEN_CACHE_FILE = os.path.join(CURRENT_DIR, "token_cache.json")
 DEVICES_FILE = os.path.join(CURRENT_DIR, "devices.json")
+TELEGRAM_VERIFY_FILE = os.path.join(CURRENT_DIR, "telegram_verifications.json")
+SECURITY_FILE = os.path.join(CURRENT_DIR, "security_settings.json")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL", "@Aimbot_Empire_Official").strip()
+TELEGRAM_BOT_USERNAME = os.environ.get("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
+TELEGRAM_GROUP_ID = os.environ.get("TELEGRAM_GROUP_ID", "").strip()
 GLORY_FILE = os.path.join(CURRENT_DIR, "glory.json")
 CLAN_HISTORY_FILE = os.path.join(CURRENT_DIR, "clan_history.json")
 USERS_FILE = os.path.join(CURRENT_DIR, "users.json")
@@ -528,7 +534,7 @@ def _current_user(request):
 
 
 def load_app_settings() -> dict:
-    defaults = {"nickname_prefixes": ["A!M", "AlM", "AI?"], "nickname_attempts": 1}
+    defaults = {"nickname_prefixes": ["A!M", "AlM", "AI?"], "nickname_attempts": 1, "max_squads_per_user": 2}
     try:
         with open(APP_SETTINGS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -538,6 +544,7 @@ def load_app_settings() -> dict:
             prefixes.append(defaults["nickname_prefixes"][len(prefixes)])
         defaults["nickname_prefixes"] = prefixes
         defaults["nickname_attempts"] = max(1, min(5, int(data.get("nickname_attempts", 1))))
+        defaults["max_squads_per_user"] = max(1, min(1000, int(data.get("max_squads_per_user", 2))))
     except Exception:
         pass
     return defaults
@@ -558,6 +565,203 @@ def _client_ip(request) -> str:
 
 def _fingerprint_hash(value: str) -> str:
     return hashlib.sha256(("guild-glory-device-v1:" + value).encode()).hexdigest()
+
+
+def _load_security_settings() -> dict:
+    defaults = {"ip_enabled": True, "device_enabled": True, "banned_ips": [], "banned_devices": []}
+    try:
+        with open(SECURITY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        defaults.update(data if isinstance(data, dict) else {})
+    except Exception:
+        pass
+    defaults["banned_ips"] = list(dict.fromkeys(str(x) for x in defaults.get("banned_ips", [])))
+    defaults["banned_devices"] = list(dict.fromkeys(str(x) for x in defaults.get("banned_devices", [])))
+    return defaults
+
+def _save_security_settings(data: dict) -> None:
+    tmp = SECURITY_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, SECURITY_FILE)
+
+
+def _load_tg_state() -> dict:
+    try:
+        with open(TELEGRAM_VERIFY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {"challenges": {}, "codes": {}}
+    except Exception:
+        return {"challenges": {}, "codes": {}}
+
+def _save_tg_state(data: dict) -> None:
+    tmp = TELEGRAM_VERIFY_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, TELEGRAM_VERIFY_FILE)
+
+def _tg_api_url(method: str) -> str:
+    return f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
+
+async def _tg_call(method: str, payload: dict) -> dict:
+    if not TELEGRAM_BOT_TOKEN:
+        return {"ok": False, "description": "Telegram bot token is not configured"}
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(_tg_api_url(method), json=payload) as resp:
+            try:
+                return await resp.json()
+            except Exception:
+                return {"ok": False, "description": f"Telegram HTTP {resp.status}"}
+
+async def _tg_send(chat_id: int, message: str) -> None:
+    await _tg_call("sendMessage", {"chat_id": chat_id, "text": message})
+
+async def api_telegram_challenge(request):
+    session = _current_user(request)
+    if not session or session.get("is_admin"):
+        return aiohttp.web.json_response({"ok": False, "error": "Please sign in as a user"}, status=401)
+    username = session["username"]
+    users = load_users()
+    user = users.get(username) or {}
+    if user.get("telegram_verified"):
+        return aiohttp.web.json_response({"ok": False, "error": "Telegram account is already verified"})
+    challenge = secrets.token_urlsafe(18)
+    state = _load_tg_state()
+    now = time.time()
+    state.setdefault("challenges", {})
+    state["challenges"] = {k:v for k,v in state["challenges"].items() if float(v.get("expires",0)) > now}
+    state["challenges"][challenge] = {"username": username, "expires": now + 600}
+    _save_tg_state(state)
+    return aiohttp.web.json_response({"ok": True, "challenge": challenge, "expires_in": 600, "bot_configured": bool(TELEGRAM_BOT_TOKEN), "channel": TELEGRAM_CHANNEL, "bot_username": TELEGRAM_BOT_USERNAME})
+
+async def api_telegram_confirm(request):
+    session = _current_user(request)
+    if not session or session.get("is_admin"):
+        return aiohttp.web.json_response({"ok": False, "error": "Please sign in as a user"}, status=401)
+    body = await request.json()
+    code = re.sub(r"\s+", "", str(body.get("code", "")))
+    if not re.fullmatch(r"[0-9]{8}", code):
+        return aiohttp.web.json_response({"ok": False, "error": "Enter the 8-digit activation code"})
+    state = _load_tg_state()
+    code_hash = hashlib.sha256(code.encode()).hexdigest()
+    record = state.get("codes", {}).get(code_hash)
+    if not record or float(record.get("expires", 0)) < time.time():
+        return aiohttp.web.json_response({"ok": False, "error": "Invalid or expired activation code"})
+    username = session["username"]
+    if record.get("website_username") != username:
+        return aiohttp.web.json_response({"ok": False, "error": "This code belongs to another website account"})
+    users = load_users()
+    user = users.get(username)
+    if not user:
+        return aiohttp.web.json_response({"ok": False, "error": "Website account not found"})
+    tg_id = str(record.get("telegram_id", ""))
+    if not tg_id or any(k != username and str(v.get("telegram_id", "")) == tg_id for k,v in users.items()):
+        return aiohttp.web.json_response({"ok": False, "error": "This Telegram account is already linked"})
+    user.update({
+        "telegram_id": tg_id,
+        "telegram_username": record.get("telegram_username", ""),
+        "telegram_first_name": record.get("first_name", ""),
+        "telegram_last_name": record.get("last_name", ""),
+        "telegram_photo_file_id": record.get("photo_file_id", ""),
+        "telegram_verified": True,
+        "telegram_verified_at": time.time(),
+        "telegram_channel_joined": True,
+        "telegram_group_joined": True,
+    })
+    save_users(users)
+    state["codes"].pop(code_hash, None)
+    _save_tg_state(state)
+    return aiohttp.web.json_response({"ok": True, "message": "Telegram verified successfully"})
+
+async def _telegram_membership(chat_id, user_id) -> bool:
+    result = await _tg_call("getChatMember", {"chat_id": chat_id, "user_id": user_id})
+    if not result.get("ok"):
+        return False
+    member = result.get("result", {})
+    status = member.get("status")
+    return status in ("creator", "administrator", "member") or (status == "restricted" and bool(member.get("is_member")))
+
+async def telegram_poll_loop():
+    offset = 0
+    while True:
+        if not TELEGRAM_BOT_TOKEN:
+            await asyncio.sleep(10)
+            continue
+        try:
+            timeout = aiohttp.ClientTimeout(total=40)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(_tg_api_url("getUpdates"), params={"timeout": 25, "offset": offset, "allowed_updates": json.dumps(["message"])}) as resp:
+                    payload = await resp.json()
+            if not payload.get("ok"):
+                await asyncio.sleep(5)
+                continue
+            for update in payload.get("result", []):
+                offset = max(offset, int(update.get("update_id", 0)) + 1)
+                msg = update.get("message") or {}
+                text = str(msg.get("text", "")).strip()
+                chat = msg.get("chat") or {}
+                sender = msg.get("from") or {}
+                chat_id = chat.get("id")
+                if not chat_id or not text.startswith("/verify"):
+                    continue
+                parts = text.split(maxsplit=1)
+                challenge = parts[1].strip() if len(parts) > 1 else ""
+                state = _load_tg_state()
+                challenge_rec = state.get("challenges", {}).get(challenge)
+                if not challenge_rec or float(challenge_rec.get("expires", 0)) < time.time():
+                    await _tg_send(chat_id, "Invalid or expired verification request. Start again from the website.")
+                    continue
+                tg_id = str(sender.get("id", ""))
+                tg_username = str(sender.get("username", "")).strip()
+                if not tg_username:
+                    await _tg_send(chat_id, "Please set a Telegram username in Telegram Settings, then try again.")
+                    continue
+                users = load_users()
+                web_user = users.get(challenge_rec.get("username"), {})
+                entered_username = str(web_user.get("telegram_username", "")).strip().lstrip("@").lower()
+                if entered_username and entered_username != tg_username.lower():
+                    await _tg_send(chat_id, "The Telegram username does not match the username entered on the website.")
+                    continue
+                already_linked = any(k != challenge_rec.get("username") and str(v.get("telegram_id", "")) == tg_id for k,v in users.items())
+                if already_linked:
+                    await _tg_send(chat_id, "This Telegram account is already linked to another website account.")
+                    continue
+                if not TELEGRAM_GROUP_ID:
+                    await _tg_send(chat_id, "Group verification is not configured yet. Please contact the website admin.")
+                    continue
+                channel_ok = await _telegram_membership(TELEGRAM_CHANNEL, int(tg_id))
+                group_ok = await _telegram_membership(TELEGRAM_GROUP_ID, int(tg_id))
+                if not channel_ok or not group_ok:
+                    missing = []
+                    if not channel_ok: missing.append("channel")
+                    if not group_ok: missing.append("group")
+                    await _tg_send(chat_id, "Join the required " + " and ".join(missing) + " and send /verify " + challenge + " again.")
+                    continue
+                code = f"{secrets.randbelow(100000000):08d}"
+                photos = await _tg_call("getUserProfilePhotos", {"user_id": int(tg_id), "limit": 1})
+                photo_id = ""
+                try:
+                    photo_id = photos["result"]["photos"][0][-1]["file_id"]
+                except Exception:
+                    pass
+                state.setdefault("codes", {})
+                state["codes"] = {k:v for k,v in state["codes"].items() if float(v.get("expires",0)) > time.time()}
+                state["codes"][hashlib.sha256(code.encode()).hexdigest()] = {
+                    "website_username": challenge_rec["username"], "telegram_id": tg_id,
+                    "telegram_username": tg_username, "first_name": str(sender.get("first_name", "")),
+                    "last_name": str(sender.get("last_name", "")), "photo_file_id": photo_id,
+                    "expires": time.time() + 600
+                }
+                state["challenges"].pop(challenge, None)
+                _save_tg_state(state)
+                await _tg_send(chat_id, "Your Guild Glory activation code is: " + code + "\nIt expires in 10 minutes. Enter it on the website.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print_info(f"Telegram verification poll error: {exc}")
+            await asyncio.sleep(4)
+
 
 
 # ==================== TEAMS STORAGE ====================
@@ -584,7 +788,7 @@ def _invalidate_teams_memo():
     _teams_memo_time = 0.0
 
 
-def save_team_file(clan_id: str, region: str, accounts: list, group_id: Optional[str] = None) -> str:
+def save_team_file(clan_id: str, region: str, accounts: list, group_id: Optional[str] = None, owner_username: Optional[str] = None) -> str:
     gid = str(group_id).strip() if group_id else _next_unique_group_id(str(clan_id))
     path = os.path.join(TEAMS_DIR, f"group_{gid}.json")
     data = {
@@ -592,6 +796,7 @@ def save_team_file(clan_id: str, region: str, accounts: list, group_id: Optional
         "region": str(region).upper(),
         "group_id": gid,
         "created_at": time.time(),
+        "owner_username": str(owner_username or "").strip().lower(),
         "accounts": accounts,
     }
     with open(path, "w", encoding="utf-8") as f:
@@ -2360,7 +2565,7 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4,
                     "server_time": int(a.get("server_time") or time.time()),
                     "aes_ak": a.get("aes_ak", ""), "iv_i": a.get("iv_i", "")
                 } for a in accounts]
-                group_id = save_team_file(clan_id, region, team_accounts)
+                group_id = save_team_file(clan_id, region, team_accounts, owner_username=owner_username)
                 _prog(f"[TEAM SAVED] Group {group_id} saved ({count}/{count} accounts)")
 
                 for a in accounts:
@@ -2819,19 +3024,29 @@ async def api_register(request):
     device_id = str(body.get("device_id", "")).strip()
     if not u or len(p) < 4:
         return aiohttp.web.json_response({"ok": False, "error": "Invalid username or password"})
-    if not device_id or len(device_id) < 16 or len(device_id) > 160:
+    if not tg or not re.fullmatch(r"[A-Za-z0-9_]{5,32}", tg):
+        return aiohttp.web.json_response({"ok": False, "error": "A valid Telegram username is required"})
+    security = _load_security_settings()
+    if security.get("device_enabled", True) and (not device_id or len(device_id) < 16 or len(device_id) > 160):
         return aiohttp.web.json_response({"ok": False, "error": "Device identity missing. Please refresh and try again."})
     if tg and not re.fullmatch(r"[A-Za-z0-9_]{5,32}", tg):
         return aiohttp.web.json_response({"ok": False, "error": "Invalid Telegram username"})
     users = load_users()
     if u in users:
         return aiohttp.web.json_response({"ok": False, "error": "Username already exists"})
-    device_hash = _fingerprint_hash(device_id)
+    device_hash = _fingerprint_hash(device_id) if device_id else ""
+    client_ip = _client_ip(request)
+    if security.get("device_enabled", True) and device_hash in security.get("banned_devices", []):
+        return aiohttp.web.json_response({"ok": False, "error": "This device/browser is blocked by admin."})
+    if security.get("ip_enabled", True) and client_ip in security.get("banned_ips", []):
+        return aiohttp.web.json_response({"ok": False, "error": "This IP address is blocked by admin."})
     for existing in users.values():
         if existing.get("is_admin"):
             continue
-        if existing.get("device_hash") == device_hash:
+        if security.get("device_enabled", True) and existing.get("device_hash") == device_hash:
             return aiohttp.web.json_response({"ok": False, "error": "An account has already been created on this device/browser."})
+        if security.get("ip_enabled", True) and existing.get("registration_ip") == client_ip:
+            return aiohttp.web.json_response({"ok": False, "error": "An account has already been created from this IP address."})
     users[u] = {
         "password": _hash_password(p),
         "is_admin": False,
@@ -2839,6 +3054,7 @@ async def api_register(request):
         "guilds": [],
         "telegram_username": tg,
         "device_hash": device_hash,
+        "registration_ip": client_ip,
         "created": time.time(),
     }
     save_users(users)
@@ -2855,7 +3071,7 @@ async def api_login(request):
         return aiohttp.web.json_response({"ok": False, "error": "Invalid credentials"})
     tok = _make_session_token()
     _sessions[tok] = {"username": u, "is_admin": user_rec.get("is_admin", False)}
-    resp = aiohttp.web.json_response({"ok": True, "is_admin": user_rec.get("is_admin", False)})
+    resp = aiohttp.web.json_response({"ok": True, "is_admin": user_rec.get("is_admin", False), "verified": bool(user_rec.get("is_admin") or user_rec.get("telegram_verified"))})
     resp.set_cookie("session", tok, max_age=86400 * 7, httponly=True)
     return resp
 
@@ -2882,6 +3098,8 @@ async def api_me(request):
         "credits": user_rec.get("credits", 0),
         "guilds": user_rec.get("guilds", []),
         "telegram_username": user_rec.get("telegram_username", ""),
+        "telegram_verified": bool(user_rec.get("is_admin") or user_rec.get("telegram_verified")),
+        "telegram_first_name": user_rec.get("telegram_first_name", ""),
     })
 
 
@@ -2904,10 +3122,33 @@ async def api_redeem(request):
     return aiohttp.web.json_response({"ok": True, "credits_added": credits, "new_balance": users[s["username"]]["credits"]})
 
 
+def count_user_active_squads(username: str) -> int:
+    target = str(username or "").strip().lower()
+    if not target or not os.path.isdir(TEAMS_DIR):
+        return 0
+    total = 0
+    for filename in os.listdir(TEAMS_DIR):
+        if not (filename.startswith("group_") and filename.endswith(".json")):
+            continue
+        try:
+            with open(os.path.join(TEAMS_DIR, filename), "r", encoding="utf-8") as fp:
+                team = json.load(fp)
+            if str(team.get("owner_username") or "").strip().lower() == target and team.get("accounts"):
+                total += 1
+        except Exception:
+            continue
+    return total
+
+
 async def api_start_guild(request):
     s = _current_user(request)
     if not s:
         return aiohttp.web.json_response({"ok": False, "error": "Not logged in"})
+    cfg = load_app_settings()
+    squad_limit = int(cfg.get("max_squads_per_user", 2))
+    active_squads = count_user_active_squads(s["username"])
+    if active_squads >= squad_limit:
+        return aiohttp.web.json_response({"ok": False, "error": f"Squad limit reached ({active_squads}/{squad_limit}). Delete an existing squad before generating another.", "active_squads": active_squads, "squad_limit": squad_limit})
     body = await request.json()
     guild_id = str(body.get("clan_id") or body.get("guild_id", "")).strip()
     try:
@@ -3712,12 +3953,68 @@ async def api_admin_coupons(request):
     return aiohttp.web.json_response({"ok": True, "coupons": out})
 
 
+async def api_admin_telegram_photo(request):
+    session = _current_user(request)
+    if not session or not session.get("is_admin"):
+        return aiohttp.web.Response(status=403, text="Forbidden")
+    username = str(request.query.get("username", "")).strip().lower()
+    user = load_users().get(username, {})
+    file_id = str(user.get("telegram_photo_file_id", ""))
+    if not file_id or not TELEGRAM_BOT_TOKEN:
+        return aiohttp.web.Response(status=404, text="No profile photo")
+    info = await _tg_call("getFile", {"file_id": file_id})
+    if not info.get("ok"):
+        return aiohttp.web.Response(status=404, text="Photo unavailable")
+    file_path = info.get("result", {}).get("file_path", "")
+    if not file_path:
+        return aiohttp.web.Response(status=404, text="Photo unavailable")
+    url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
+    try:
+        async with aiohttp.ClientSession() as client:
+            async with client.get(url) as response:
+                if response.status != 200:
+                    return aiohttp.web.Response(status=404, text="Photo unavailable")
+                body = await response.read()
+                return aiohttp.web.Response(body=body, content_type=response.headers.get("Content-Type", "image/jpeg"), headers={"Cache-Control":"private, max-age=300"})
+    except Exception:
+        return aiohttp.web.Response(status=502, text="Photo fetch failed")
+
+async def api_admin_security(request):
+    session = _current_user(request)
+    if not session or not session.get("is_admin"):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"}, status=403)
+    settings = _load_security_settings()
+    if request.method == "POST":
+        body = await request.json()
+        if "ip_enabled" in body: settings["ip_enabled"] = bool(body["ip_enabled"])
+        if "device_enabled" in body: settings["device_enabled"] = bool(body["device_enabled"])
+        action = str(body.get("action", "")).lower()
+        value = str(body.get("value", "")).strip()
+        if action in ("ban_ip", "unban_ip"):
+            if not re.fullmatch(r"[0-9a-fA-F:.]{3,64}", value):
+                return aiohttp.web.json_response({"ok": False, "error": "Invalid IP address"})
+            arr = settings.setdefault("banned_ips", [])
+            if action == "ban_ip" and value not in arr: arr.append(value)
+            if action == "unban_ip": settings["banned_ips"] = [x for x in arr if x != value]
+        elif action in ("ban_device", "unban_device"):
+            if not re.fullmatch(r"[A-Fa-f0-9]{64}", value):
+                return aiohttp.web.json_response({"ok": False, "error": "Device ID must be a 64-character device hash"})
+            arr = settings.setdefault("banned_devices", [])
+            if action == "ban_device" and value not in arr: arr.append(value)
+            if action == "unban_device": settings["banned_devices"] = [x for x in arr if x != value]
+        _save_security_settings(settings)
+    return aiohttp.web.json_response({"ok": True, **settings})
+
 async def api_admin_users(request):
     s = _current_user(request)
     if not s or not s.get("is_admin"):
         return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"})
     out = [
-        {"username": k, "credits": v.get("credits", 0), "guilds": v.get("guilds", []), "created": v.get("created", 0)}
+        {"username": k, "credits": v.get("credits", 0), "guilds": v.get("guilds", []), "created": v.get("created", 0),
+         "telegram_id": v.get("telegram_id", ""), "telegram_username": v.get("telegram_username", ""),
+         "telegram_first_name": v.get("telegram_first_name", ""), "telegram_last_name": v.get("telegram_last_name", ""),
+         "telegram_verified": bool(v.get("telegram_verified")), "telegram_photo_file_id": v.get("telegram_photo_file_id", ""),
+         "registration_ip": v.get("registration_ip", ""), "device_hash": v.get("device_hash", "")}
         for k, v in load_users().items()
     ]
     out.sort(key=lambda x: x.get("created", 0), reverse=True)
@@ -3891,6 +4188,16 @@ async def api_admin_settings(request):
             v = max(300, int(body["token_cache_ttl"]))
             br_engine.TOKEN_CACHE_TTL = v
             globals()["TOKEN_CACHE_TTL"] = v
+        if "max_squads_per_user" in body:
+            try:
+                max_squads = int(body["max_squads_per_user"])
+            except (TypeError, ValueError):
+                return aiohttp.web.json_response({"ok": False, "error": "Squad limit must be a whole number."})
+            if max_squads < 1 or max_squads > 1000:
+                return aiohttp.web.json_response({"ok": False, "error": "Squad limit must be between 1 and 1000."})
+            cfg = load_app_settings()
+            cfg["max_squads_per_user"] = max_squads
+            save_app_settings(cfg)
         if any(k in body for k in ("nickname_prefix_1", "nickname_prefix_2", "nickname_prefix_3", "nickname_attempts")):
             cfg = load_app_settings()
             prefixes = [
@@ -3900,7 +4207,8 @@ async def api_admin_settings(request):
             ]
             if any(not re.fullmatch(r"[A-Z]{3}", x) for x in prefixes) or len(set(prefixes)) != 3:
                 return aiohttp.web.json_response({"ok": False, "error": "All three nickname prefixes must be different and exactly 3 English letters."})
-            cfg = {"nickname_prefixes": prefixes, "nickname_attempts": max(1, min(5, int(body.get("nickname_attempts", cfg["nickname_attempts"]))))}
+            cfg["nickname_prefixes"] = prefixes
+            cfg["nickname_attempts"] = max(1, min(5, int(body.get("nickname_attempts", cfg["nickname_attempts"]))))
             save_app_settings(cfg)
         bot_state.log(
             f"[ADMIN] Engine updated: MaxConc={br_engine.MAX_CONCURRENT_MATCHES}, Idle={br_engine.MATCH_IDLE_TIMEOUT}s, Search={br_engine.MATCH_SEARCH_TIMEOUT}s",
@@ -3916,6 +4224,7 @@ async def api_admin_settings(request):
         "nickname_prefix_2": load_app_settings()["nickname_prefixes"][1],
         "nickname_prefix_3": load_app_settings()["nickname_prefixes"][2],
         "nickname_attempts": load_app_settings()["nickname_attempts"],
+        "max_squads_per_user": load_app_settings()["max_squads_per_user"],
     })
 
 
@@ -3974,8 +4283,26 @@ async def api_admin_history(request):
 
 
 # ==================== WEB APPLICATION INITIALIZATION ====================
+@aiohttp.web.middleware
+async def telegram_verification_middleware(request, handler):
+    path = request.path
+    if path.startswith("/api/") and not path.startswith("/api/admin/") and path not in (
+        "/api/ping", "/api/auth/register", "/api/auth/login", "/api/auth/logout",
+        "/api/auth/me", "/api/auth/telegram/challenge", "/api/auth/telegram/confirm"
+    ):
+        current = _current_user(request)
+        if current and not current.get("is_admin"):
+            user = load_users().get(current.get("username"), {})
+            security = _load_security_settings()
+            request_ip = _client_ip(request)
+            if request_ip in security.get("banned_ips", []) or str(user.get("device_hash", "")) in security.get("banned_devices", []):
+                return aiohttp.web.json_response({"ok": False, "error": "This IP address or device/browser has been blocked by admin."}, status=403)
+            if not user.get("telegram_verified"):
+                return aiohttp.web.json_response({"ok": False, "error": "Telegram verification required", "verification_required": True}, status=403)
+    return await handler(request)
+
 def create_web_app() -> aiohttp.web.Application:
-    app = aiohttp.web.Application()
+    app = aiohttp.web.Application(middlewares=[telegram_verification_middleware])
 
     # Route mappings
     app.router.add_get("/", serve_login)
@@ -4015,6 +4342,8 @@ def create_web_app() -> aiohttp.web.Application:
     app.router.add_post("/api/auth/login", api_login)
     app.router.add_post("/api/auth/logout", api_logout)
     app.router.add_get("/api/auth/me", api_me)
+    app.router.add_post("/api/auth/telegram/challenge", api_telegram_challenge)
+    app.router.add_post("/api/auth/telegram/confirm", api_telegram_confirm)
     app.router.add_post("/api/user/redeem", api_redeem)
     app.router.add_post("/api/user/start_guild", api_start_guild)
     app.router.add_post("/api/user/change_password", api_change_password)
@@ -4028,6 +4357,9 @@ def create_web_app() -> aiohttp.web.Application:
     app.router.add_post("/api/admin/coupon/delete", api_admin_coupon_delete)
     app.router.add_get("/api/admin/coupons", api_admin_coupons)
     app.router.add_get("/api/admin/users", api_admin_users)
+    app.router.add_get("/api/admin/security", api_admin_security)
+    app.router.add_post("/api/admin/security", api_admin_security)
+    app.router.add_get("/api/admin/telegram-photo", api_admin_telegram_photo)
     app.router.add_post("/api/admin/user/action", api_admin_user_action)
     app.router.add_post("/api/admin/credits/add", api_admin_add_credits)
     app.router.add_get("/api/admin/notices", api_admin_notices)
@@ -4055,6 +4387,12 @@ async def main():
     await runner.setup()
     site = aiohttp.web.TCPSite(runner, WEB_HOST, WEB_PORT)
     await site.start()
+    if TELEGRAM_BOT_TOKEN:
+        await _tg_call("deleteWebhook", {"drop_pending_updates": False})
+        asyncio.create_task(telegram_poll_loop())
+        print_info("Telegram activation bot polling started")
+    else:
+        print_info("Telegram bot disabled: set TELEGRAM_BOT_TOKEN")
 
     print_success(f"AIMBOT BR Rank Glory Web Server Online -> http://localhost:{WEB_PORT}")
     print_info(f"User Portal      : http://localhost:{WEB_PORT}/")
